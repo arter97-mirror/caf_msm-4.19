@@ -472,6 +472,9 @@ int mhi_queue_skb(struct mhi_device *mhi_dev,
 	if (ret)
 		goto map_error;
 
+	/* Publish ownership only after the slot is successfully mapped. */
+	buf_info->used = true;
+
 	mhi_tre = tre_ring->wp;
 
 	mhi_tre->ptr = MHI_TRE_DATA_PTR(buf_info->p_addr);
@@ -548,11 +551,11 @@ int mhi_queue_dma(struct mhi_device *mhi_dev,
 	buf_info->wp = tre_ring->wp;
 	buf_info->dir = mhi_chan->dir;
 	buf_info->len = len;
+	buf_info->used = true;
 
 	mhi_tre = tre_ring->wp;
 
 	if (mhi_chan->xfer_type == MHI_XFER_RSC_DMA) {
-		buf_info->used = true;
 		mhi_tre->ptr =
 			MHI_RSCTRE_DATA_PTR(buf_info->p_addr, buf_info->len);
 		mhi_tre->dword[0] =
@@ -625,6 +628,12 @@ int mhi_gen_tre(struct mhi_controller *mhi_cntrl,
 	ret = mhi_cntrl->map_single(mhi_cntrl, buf_info);
 	if (ret)
 		return ret;
+
+	/*
+	 * Publish ownership only after the slot is populated and mapped.
+	 * Together, wp and used identify the queued TRE for the consume path.
+	 */
+	buf_info->used = true;
 
 	eob = !!(flags & MHI_EOB);
 	eot = !!(flags & MHI_EOT);
@@ -932,6 +941,13 @@ static int parse_xfer_event(struct mhi_controller *mhi_cntrl,
 		void *dev_rp;
 		struct mhi_buf_info *buf_info;
 		u16 xfer_len;
+		size_t buf_len;
+
+		if (!is_valid_ring_ptr(tre_ring, ptr)) {
+			MHI_ERR("Invalid transfer event pointer 0x%llx\n",
+				(u64)ptr);
+			break;
+		}
 
 		/* Get the TRB this event points to */
 		ev_tre = mhi_to_virtual(tre_ring, ptr);
@@ -947,6 +963,21 @@ static int parse_xfer_event(struct mhi_controller *mhi_cntrl,
 		local_rp = tre_ring->rp;
 		while (local_rp != dev_rp) {
 			buf_info = buf_ring->rp;
+
+			/*
+			 * Queue paths populate the two rings in lockstep.
+			 * Stop at an unqueued slot or a mismatched owning TRE
+			 * rather than replaying stale client buffer pointers.
+			 */
+			if (unlikely(!buf_info->used ||
+				     buf_info->wp != local_rp)) {
+				MHI_ERR("desync ch %d used %d rp 0x%llx\n",
+					mhi_chan->chan, buf_info->used,
+					(u64)mhi_to_physical(tre_ring,
+							    local_rp));
+				break;
+			}
+
 			/* if it's last tre get len from the event */
 			if (local_rp == ev_tre)
 				xfer_len = MHI_TRE_GET_EV_LEN(event);
@@ -960,6 +991,12 @@ static int parse_xfer_event(struct mhi_controller *mhi_cntrl,
 			result.buf_addr = buf_info->cb_buf;
 			result.bytes_xferd = min_t(u16, xfer_len,
 					buf_info->len);
+
+			/* Save recycle data before releasing the slot. */
+			buf_len = buf_info->len;
+			buf_info->used = false;
+			buf_info->cb_buf = NULL;
+
 			mhi_del_ring_element(mhi_cntrl, buf_ring);
 			mhi_del_ring_element(mhi_cntrl, tre_ring);
 			local_rp = tre_ring->rp;
@@ -977,12 +1014,12 @@ static int parse_xfer_event(struct mhi_controller *mhi_cntrl,
 			 */
 			if (mhi_chan->pre_alloc) {
 				if (mhi_queue_buf(mhi_chan->mhi_dev, mhi_chan,
-						  buf_info->cb_buf,
-						  buf_info->len, MHI_EOT)) {
+						  result.buf_addr,
+						  buf_len, MHI_EOT)) {
 					MHI_ERR(
 						"Error recycling buffer for chan:%d\n",
 						mhi_chan->chan);
-					kfree(buf_info->cb_buf);
+					kfree(result.buf_addr);
 				}
 			}
 		}
@@ -1026,11 +1063,9 @@ static int parse_xfer_event(struct mhi_controller *mhi_cntrl,
 		read_unlock_irqrestore(&mhi_cntrl->pm_lock, rflags);
 		break;
 	case MHI_EV_CC_BAD_TRE:
-		MHI_ASSERT(1, "Received BAD TRE event for ring");
-		break;
 	default:
-		MHI_CRITICAL("Unknown TX completion.\n");
-
+		MHI_ERR("Unknown TX event code 0x%x on chan %d, dropping\n",
+			ev_code, mhi_chan->chan);
 		break;
 	} /* switch(MHI_EV_READ_CODE(EV_TRB_CODE,event)) */
 
@@ -1124,10 +1159,19 @@ static void mhi_process_cmd_completion(struct mhi_controller *mhi_cntrl,
 	enum mhi_cmd_type type;
 	u32 chan;
 
+	if (!is_valid_ring_ptr(mhi_ring, ptr)) {
+		MHI_ERR("Command completion points outside of the cmd ring\n");
+		return;
+	}
+
 	cmd_pkt = mhi_to_virtual(mhi_ring, ptr);
 
-	/* out of order completion received */
-	MHI_ASSERT(cmd_pkt != mhi_ring->rp, "Out of order cmd completion");
+	/* Drop out-of-order completions without advancing the command ring. */
+	if (cmd_pkt != mhi_ring->rp) {
+		MHI_ERR("Out of order cmd 0x%llx, expected 0x%llx; drop\n",
+			(u64)ptr, (u64)mhi_to_physical(mhi_ring, mhi_ring->rp));
+		return;
+	}
 
 	type = MHI_TRE_GET_CMD_TYPE(cmd_pkt);
 
@@ -2027,13 +2071,18 @@ static void mhi_reset_data_chan(struct mhi_controller *mhi_cntrl,
 
 		if (!buf_info->pre_mapped)
 			mhi_cntrl->unmap_single(mhi_cntrl, buf_info);
+
+		/* Release ownership before the slot can be reused. */
+		result.buf_addr = buf_info->cb_buf;
+		buf_info->used = false;
+		buf_info->cb_buf = NULL;
+
 		mhi_del_ring_element(mhi_cntrl, buf_ring);
 		mhi_del_ring_element(mhi_cntrl, tre_ring);
 
 		if (mhi_chan->pre_alloc) {
-			kfree(buf_info->cb_buf);
+			kfree(result.buf_addr);
 		} else {
-			result.buf_addr = buf_info->cb_buf;
 			mhi_chan->xfer_cb(mhi_chan->mhi_dev, &result);
 		}
 	}
